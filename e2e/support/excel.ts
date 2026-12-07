@@ -3,11 +3,13 @@ import {
   mkdir,
   readFile,
   readdir,
+  writeFile,
 } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import { Workbook, type Worksheet } from "exceljs";
+import JSZip from "jszip";
 
 import {
   EVIDENCE_ROOT,
@@ -525,6 +527,53 @@ function addSummarySheet(
   }
 }
 
+const ONE_CELL_ANCHOR_PATTERN =
+  /<xdr:oneCellAnchor\b([^>]*)>([\s\S]*?)<\/xdr:oneCellAnchor>/g;
+
+/**
+ * ExcelJS は画像の `xdr:spPr/a:xfrm/a:ext` を 0x0 で出力する。
+ * Excel や LibreOffice はアンカー側の `xdr:ext` を参照するため表示できるが、
+ * iBizOffice など一部のビューアは `a:ext` をそのまま解釈して画像を 0x0 で描画する。
+ * 生成後に drawing XML を補正し、`a:ext` をアンカーの実サイズへ揃える。
+ */
+function normalizeDrawingXml(xml: string): string {
+  return xml.replace(
+    ONE_CELL_ANCHOR_PATTERN,
+    (_match: string, attributes: string, body: string) => {
+      const extMatch = body.match(/<xdr:ext cx="(\d+)" cy="(\d+)"\s*\/>/);
+      if (!extMatch) {
+        return `<xdr:oneCellAnchor${attributes}>${body}</xdr:oneCellAnchor>`;
+      }
+      const [, cx, cy] = extMatch;
+      const normalizedBody = body.replace(
+        /<a:ext cx="0" cy="0"\s*\/>/,
+        `<a:ext cx="${cx}" cy="${cy}"/>`,
+      );
+      // iBizOffice の出力に合わせて editAs 属性を外す
+      const normalizedAttributes = attributes.replace(/\s+editAs="[^"]*"/, "");
+      return `<xdr:oneCellAnchor${normalizedAttributes}>${normalizedBody}</xdr:oneCellAnchor>`;
+    },
+  );
+}
+
+async function normalizeWorkbookImages(buffer: Buffer): Promise<Buffer> {
+  const zip = await JSZip.loadAsync(buffer);
+  const drawings = Object.keys(zip.files).filter((name) =>
+    /^xl\/drawings\/drawing\d+\.xml$/.test(name),
+  );
+
+  for (const name of drawings) {
+    const entry = zip.file(name);
+    if (!entry) {
+      continue;
+    }
+    const xml = await entry.async("string");
+    zip.file(name, normalizeDrawingXml(xml));
+  }
+
+  return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+}
+
 export async function buildEvidenceWorkbook(): Promise<BuildResult | null> {
   const cases = await loadCases();
   if (cases.length === 0) {
@@ -559,7 +608,8 @@ export async function buildEvidenceWorkbook(): Promise<BuildResult | null> {
   await mkdir(EVIDENCE_ROOT, { recursive: true });
   const stamp = formatFileStamp(new Date());
   const file = path.join(EVIDENCE_ROOT, `e2e-evidence-${stamp}.xlsx`);
-  await workbook.xlsx.writeFile(file);
+  const buffer = await workbook.xlsx.writeBuffer();
+  await writeFile(file, await normalizeWorkbookImages(Buffer.from(buffer)));
 
   const latestFile = path.join(EVIDENCE_ROOT, "e2e-evidence.xlsx");
   await copyFile(file, latestFile);

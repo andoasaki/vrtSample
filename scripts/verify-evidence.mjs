@@ -1,7 +1,9 @@
 import path from "node:path";
+import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 import ExcelJS from "exceljs";
+import JSZip from "jszip";
 
 const { Workbook } = ExcelJS;
 
@@ -53,12 +55,56 @@ if (totalImages !== declaredImages) {
   fail(`画像枚数が一致しません (サマリー: ${declaredImages}, 実体: ${totalImages})`);
 }
 
+// iBizOffice など一部のビューアは xdr:spPr/a:xfrm/a:ext を参照するため、
+// ExcelJS が出力する 0x0 のまま残っていないか検査する。
+const zip = await JSZip.loadAsync(await readFile(file));
+const drawingNames = Object.keys(zip.files).filter((name) =>
+  /^xl\/drawings\/drawing\d+\.xml$/.test(name),
+);
+let anchorCount = 0;
+const brokenAnchors = [];
+for (const name of drawingNames) {
+  const entry = zip.file(name);
+  if (!entry) {
+    continue;
+  }
+  const xml = await entry.async("string");
+  for (const match of xml.matchAll(
+    /<xdr:oneCellAnchor\b[^>]*>([\s\S]*?)<\/xdr:oneCellAnchor>/g,
+  )) {
+    const body = match[1];
+    const anchorExt = body.match(/<xdr:ext cx="(\d+)" cy="(\d+)"/);
+    if (!anchorExt) {
+      continue;
+    }
+    anchorCount += 1;
+    const shapeExt = body.match(/<a:ext cx="(\d+)" cy="(\d+)"/);
+    const normalized =
+      shapeExt !== null &&
+      shapeExt[1] === anchorExt[1] &&
+      shapeExt[2] === anchorExt[2] &&
+      shapeExt[1] !== "0" &&
+      shapeExt[2] !== "0";
+    if (!normalized) {
+      brokenAnchors.push(name);
+    }
+  }
+}
+
+if (brokenAnchors.length > 0) {
+  const unique = [...new Set(brokenAnchors)];
+  fail(
+    `画像の実サイズが drawing XML に反映されていません (${unique.join(", ")})`,
+  );
+}
+
 console.log(`[verify] ファイル: ${file}`);
 console.log(`[verify] シート数: ${workbook.worksheets.length} (サマリー + ${detailSheets.length})`);
 console.log(`[verify] 画像枚数: ${totalImages}`);
 for (const item of imageCounts) {
   console.log(`  - ${item.name}: ${item.images} 枚`);
 }
+console.log(`[verify] 画像アンカー: ${anchorCount} 件（実サイズ反映済み）`);
 
 if (process.exitCode === 1) {
   process.exit(process.exitCode);
